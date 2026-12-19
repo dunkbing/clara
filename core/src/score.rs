@@ -792,11 +792,15 @@ const VALUES: [(u32, u8, u8); 8] = [
     (1, 16, 0),
 ];
 
+/// Whether a value of `len` sixteenths may start at `offset` in the measure
+/// without hiding the beat. Inside a beat, the sixteenth–eighth–sixteenth
+/// and sixteenth–dotted-eighth figures are written whole, not tied.
 fn fits(offset: u32, len: u32, measure_len: u32) -> bool {
     match len {
         16 => offset == 0 && measure_len == 16,
-        12 | 8 | 6 | 4 | 3 => offset % 4 == 0,
-        2 => offset % 2 == 0,
+        12 | 8 | 6 | 4 => offset % 4 == 0,
+        3 => offset % 4 <= 1,
+        2 => offset % 2 == 0 || offset % 4 == 1,
         _ => true,
     }
 }
@@ -1304,6 +1308,11 @@ mod tests {
         assert_eq!(decompose(2, 6, 16), vec![(2, 2, 8, 0), (4, 4, 4, 0)]);
         assert_eq!(decompose(0, 6, 16), vec![(0, 6, 4, 1)]);
         assert_eq!(decompose(0, 12, 12), vec![(0, 12, 2, 1)]);
+        // Sixteenth–eighth–sixteenth and sixteenth–dotted eighth, untied;
+        // an eighth across the beat is still tied.
+        assert_eq!(decompose(1, 2, 16), vec![(1, 2, 8, 0)]);
+        assert_eq!(decompose(5, 3, 16), vec![(5, 3, 8, 1)]);
+        assert_eq!(decompose(3, 2, 16), vec![(3, 1, 16, 0), (4, 1, 16, 0)]);
     }
 
     /// Notes of I–IV–V7–I in a key (`tonic`, major or minor), a melody on
