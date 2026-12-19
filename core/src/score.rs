@@ -317,6 +317,12 @@ impl BeatGrid {
         i as f64 + (t - b[i]) / (b[i + 1] - b[i])
     }
 
+    /// The time at a continuous beat position (the inverse of `position`).
+    fn time(&self, pos: f64) -> f64 {
+        let b = &self.times;
+        let i = (pos.floor().max(0.0) as usize).min(b.len() - 2);
+        b[i] + (pos - i as f64) * (b[i + 1] - b[i])
+    }
 }
 
 /// The phase (a time) that best aligns a straight beat grid of period `p` s.
@@ -435,6 +441,7 @@ fn estimate_meter(notes: &[NoteEvent], grid: &BeatGrid, fixed: Option<u8>) -> (u
     for (f, a) in features.iter_mut().zip(&accent) {
         f[24] = *a;
     }
+    let novelty = harmonic_novelty(notes, grid);
     let candidates: Vec<u8> = match fixed {
         Some(m) => vec![m.max(1)],
         None => match meter_from_repetition(&features) {
@@ -442,21 +449,32 @@ fn estimate_meter(notes: &[NoteEvent], grid: &BeatGrid, fixed: Option<u8>) -> (u
             None => vec![4, 3],
         },
     };
+    // How much more a cue is on a phase's beats than off them, in
+    // standard deviations of the cue.
+    let contrast = |cue: &[f64], m: usize, phase: usize| {
+        let (mut on, mut on_n, mut off, mut off_n) = (0.0, 0, 0.0, 0);
+        for (i, a) in cue.iter().enumerate() {
+            if i % m == phase {
+                on += a;
+                on_n += 1;
+            } else {
+                off += a;
+                off_n += 1;
+            }
+        }
+        let mean = cue.iter().sum::<f64>() / cue.len().max(1) as f64;
+        let sd = (cue.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / cue.len().max(1) as f64).sqrt().max(1e-9);
+        (on / on_n.max(1) as f64 - off / off_n.max(1) as f64) / sd
+    };
     let mut results: Vec<(f64, u8, usize)> = Vec::new();
     for m in candidates {
         for phase in 0..m as usize {
-            let (mut on, mut on_n, mut off, mut off_n) = (0.0, 0, 0.0, 0);
-            for (i, a) in accent.iter().enumerate() {
-                if i % m as usize == phase {
-                    on += a;
-                    on_n += 1;
-                } else {
-                    off += a;
-                    off_n += 1;
-                }
-            }
-            let contrast = on / on_n.max(1) as f64 - off / off_n.max(1) as f64;
-            let score = contrast * if m == 4 { 1.15 } else { 1.0 };
+            // Accents (loud, long and low notes on the beat) and harmonic
+            // change: chords change on downbeats. A pianist's melody often
+            // crowds onto the half bar (Haru Haru's pickups), where accents
+            // alone put the barline.
+            let score = (contrast(&accent, m as usize, phase) + contrast(&novelty, m as usize, phase))
+                * if m == 4 { 1.15 } else { 1.0 };
             results.push((score, m, phase));
         }
     }
@@ -468,6 +486,39 @@ fn estimate_meter(notes: &[NoteEvent], grid: &BeatGrid, fixed: Option<u8>) -> (u
         .map(|(sc, m, ph)| (sc + if ph == 0 { bonus } else { 0.0 }, m, ph))
         .fold((f64::MIN, 4u8, 0usize), |b, r| if r.0 > b.0 { r } else { b });
     (best.1, best.2)
+}
+
+/// Per beat, how much the harmony of the two beats from it differs from the
+/// two before it (1 − the cosine of their pitch-class profiles, each note
+/// counted for how long it sounds in each beat, bass notes more).
+fn harmonic_novelty(notes: &[NoteEvent], grid: &BeatGrid) -> Vec<f64> {
+    let n_beats = grid.times.len();
+    let mut chroma = vec![[0.0f64; 12]; n_beats];
+    for n in notes {
+        let (s, e) = (grid.position(n.start), grid.position(n.end));
+        let w = n.velocity as f64 / 127.0 * if n.pitch < 55 { 1.5 } else { 1.0 };
+        let first = s.floor().max(0.0) as usize;
+        let last = (e.ceil().max(0.0) as usize).min(n_beats);
+        for (k, c) in chroma.iter_mut().enumerate().take(last).skip(first) {
+            let overlap = e.min(k as f64 + 1.0) - s.max(k as f64);
+            if overlap > 0.0 {
+                c[(n.pitch % 12) as usize] += overlap * w;
+            }
+        }
+    }
+    let mut novelty = vec![0.0; n_beats];
+    for i in 2..n_beats.saturating_sub(2) {
+        let mut before = [0.0; 12];
+        let mut after = [0.0; 12];
+        for pc in 0..12 {
+            before[pc] = chroma[i - 2][pc] + chroma[i - 1][pc];
+            after[pc] = chroma[i][pc] + chroma[i + 1][pc];
+        }
+        let dot: f64 = (0..12).map(|pc| before[pc] * after[pc]).sum();
+        let norm = |v: &[f64; 12]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        novelty[i] = 1.0 - dot / (norm(&before) * norm(&after)).max(1e-9);
+    }
+    novelty
 }
 
 // ------------------------------------------------------------------- key
@@ -509,9 +560,10 @@ fn estimate_key(notes: &[NoteEvent]) -> (i8, bool) {
             let r = correlation(&hist, &profile);
             if r > best.0 {
                 let major_tonic = if is_minor { (tonic + 3) % 12 } else { tonic };
-                // Pitch class -> fifths, preferring at most 6 accidentals (F# over Gb).
+                // Pitch class -> fifths, preferring at most 6 accidentals,
+                // and flats at 6: G-flat major, E-flat minor.
                 let mut fifths = ((major_tonic * 7) % 12) as i8;
-                if fifths > 6 {
+                if fifths > 5 {
                     fifths -= 12;
                 }
                 best = (r, fifths, is_minor);
@@ -519,6 +571,37 @@ fn estimate_key(notes: &[NoteEvent]) -> (i8, bool) {
         }
     }
     (best.1, best.2)
+}
+
+/// A major key and its relative minor share their notes, so note counts
+/// alone often take one for the other. The chords tell them apart: switch
+/// to the relative key when its tonic chord sounds well over twice as long
+/// as the found key's (Haru Haru's C♭maj7–D♭–E♭m never touches G♭).
+fn relative_mode(q: &[QNote], measure_len: i64, (fifths, minor): (i8, bool)) -> (i8, bool) {
+    let spans = chords::recognize(q, measure_len, fifths, minor);
+    let tonic = |fifths: i8, minor: bool| {
+        let major = (fifths as i32 * 7).rem_euclid(12) as u8;
+        if minor { (major + 9) % 12 } else { major }
+    };
+    let (home, other) = (tonic(fifths, minor), tonic(fifths, !minor));
+    let lasting = |root: u8, minor: bool| -> i64 {
+        spans
+            .iter()
+            .filter(|s| s.chord.root == root && s.chord.bass.is_none_or(|b| b == root))
+            .filter(|s| {
+                use chords::Quality::*;
+                if minor { matches!(s.chord.quality, Minor | Minor7) } else { matches!(s.chord.quality, Major | Major7) }
+            })
+            .map(|s| s.end - s.start)
+            .sum()
+    };
+    let total: i64 = spans.iter().map(|s| s.end - s.start).sum();
+    let (here, there) = (lasting(home, minor), lasting(other, !minor));
+    if there as f64 > 2.5 * here as f64 && there as f64 > 0.15 * total as f64 {
+        (fifths, !minor)
+    } else {
+        (fifths, minor)
+    }
 }
 
 // -------------------------------------------------------------- spelling
@@ -582,20 +665,30 @@ pub fn spell(midi: u8, fifths: i8, minor: bool) -> (u8, i8, i8) {
 type QNote = GridNote;
 
 /// Assign each note to a hand (0 right, 1 left).
+/// Which hand plays each note (0 right, 1 left).
 fn separate_hands(notes: &[QNote], split: Option<u8>) -> Vec<usize> {
     if let Some(sp) = split {
         return notes.iter().map(|n| if n.pitch >= sp { 0 } else { 1 }).collect();
     }
     let mut hands = vec![0usize; notes.len()];
-    let (mut rh, mut lh) = (67.0f64, 50.0f64);
+    let (mut rh_run, mut lh_run) = (67.0f64, 50.0f64);
     let mut i = 0;
     while i < notes.len() {
+        let (rh, lh) = (rh_run, lh_run);
         let mut j = i;
         while j < notes.len() && notes[j].start == notes[i].start {
             j += 1;
         }
         let mut idx: Vec<usize> = (i..j).collect();
         idx.sort_by_key(|&k| notes[k].pitch);
+        // Where the hands are: halfway between where they were and where
+        // the notes within a beat put them, if those fall into a left and a
+        // right hand (a melody dropping below middle C over a low left hand
+        // stays in the right).
+        let (rh, lh) = match hand_centers(notes, notes[i].start) {
+            Some((left, right)) => ((rh + right) / 2.0, (lh + left) / 2.0),
+            None => (rh, lh),
+        };
         // Try every split of this onset cluster: lowest k notes to the left hand.
         let mut best = (f64::MAX, 0usize);
         for k in 0..=idx.len() {
@@ -636,6 +729,7 @@ fn separate_hands(notes: &[QNote], split: Option<u8>) -> Vec<usize> {
         for &q in right {
             hands[q] = 0;
         }
+        let (mut rh, mut lh) = (rh_run, lh_run);
         let mean = |part: &[usize]| part.iter().map(|&q| notes[q].pitch as f64).sum::<f64>() / part.len() as f64;
         if !right.is_empty() {
             rh = 0.7 * rh + 0.3 * mean(right);
@@ -651,9 +745,37 @@ fn separate_hands(notes: &[QNote], split: Option<u8>) -> Vec<usize> {
             rh = mid + 3.5;
             lh = mid - 3.5;
         }
+        (rh_run, lh_run) = (rh, lh);
         i = j;
     }
     hands
+}
+
+/// Where the hands are around `at`: the pitches struck within a beat
+/// split into a low and a high group (1-D two-means), as (left, right)
+/// centres; `None` unless the groups lie well apart.
+fn hand_centers(notes: &[QNote], at: i64) -> Option<(f64, f64)> {
+    let reach = DIVISIONS as i64;
+    let mut p: Vec<f64> = notes.iter().filter(|n| (n.start - at).abs() <= reach).map(|n| n.pitch as f64).collect();
+    if p.len() < 3 {
+        return None;
+    }
+    p.sort_by(f64::total_cmp);
+    let total: f64 = p.iter().sum();
+    let total_sq: f64 = p.iter().map(|x| x * x).sum();
+    let (mut sum, mut sq) = (0.0, 0.0);
+    let mut best: Option<(f64, f64, f64)> = None;
+    for k in 1..p.len() {
+        sum += p[k - 1];
+        sq += p[k - 1] * p[k - 1];
+        let (n1, n2) = (k as f64, (p.len() - k) as f64);
+        let sse = (sq - sum * sum / n1) + ((total_sq - sq) - (total - sum) * (total - sum) / n2);
+        if best.is_none_or(|b| sse < b.0) {
+            best = Some((sse, sum / n1, (total - sum) / n2));
+        }
+    }
+    // A left hand: low (centred at most at A3) and well apart from the right.
+    best.and_then(|(_, left, right)| (right - left >= 9.0 && left <= 57.0).then_some((left, right)))
 }
 
 // ------------------------------------------------------------- durations
@@ -815,6 +937,35 @@ pub fn beat_times(notes: &[NoteEvent], s: &ScoreSettings) -> Vec<f64> {
     beat_grid(&notes, s).0.times
 }
 
+/// Dev probe: the beat times, beats per measure and the index of the first
+/// downbeat, as the score builder finds them.
+#[doc(hidden)]
+pub fn meter_probe(notes: &[NoteEvent], s: &ScoreSettings) -> (Vec<f64>, u8, usize) {
+    let notes = clean(notes, s);
+    if notes.is_empty() {
+        return (Vec::new(), 4, 0);
+    }
+    let (grid, _) = beat_grid(&notes, s);
+    let (bpm, phase) = estimate_meter(&notes, &grid, s.beats_per_measure);
+    (grid.times, bpm, phase)
+}
+
+/// Dev probe: the key the score builder finds, as (fifths, minor).
+#[doc(hidden)]
+pub fn key_probe(notes: &[NoteEvent], s: &ScoreSettings) -> (i8, bool) {
+    let d = draft_with_melody(notes, None, s);
+    (d.key_fifths, d.minor)
+}
+
+/// Dev probe: the notes-mode chord symbols with their start and end in the
+/// recording, in seconds (for comparing with timed chord labels).
+#[doc(hidden)]
+pub fn chord_probe(notes: &[NoteEvent], s: &ScoreSettings) -> Vec<(f64, f64, chords::ChordSpan, Symbol)> {
+    let (d, timing) = draft_and_timing(notes, None, s);
+    let at = |tick: i64| timing.as_ref().map_or(0.0, |(grid, offset)| grid.time((tick + offset) as f64 / DIVISIONS as f64));
+    d.chords.iter().map(|c| (at(c.start), at(c.end), *c, Symbol::new(&c.chord, d.key_fifths, d.minor))).collect()
+}
+
 pub fn build(notes: &[NoteEvent], s: &ScoreSettings) -> Score {
     build_with_melody(notes, None, s)
 }
@@ -828,11 +979,17 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
 /// What `build_with_melody` engraves, as notes on the grid the editor can
 /// change ([`Draft`]).
 pub fn draft_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s: &ScoreSettings) -> Draft {
+    draft_and_timing(notes, melody_source, s).0
+}
+
+/// `draft_with_melody`, and where the draft sits in the recording: the beat
+/// grid and the grid tick (in divisions) of the draft's tick 0.
+fn draft_and_timing(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s: &ScoreSettings) -> (Draft, Option<(BeatGrid, i64)>) {
     let raw = notes;
     let notes = clean(notes, s);
     let empty = || Draft::new(s.tempo_bpm.unwrap_or(100.0), s.beats_per_measure.unwrap_or(4), 0, false, s.accompaniment);
     if notes.is_empty() {
-        return empty();
+        return (empty(), None);
     }
     let (grid, tempo_bpm) = beat_grid(&notes, s);
 
@@ -866,7 +1023,7 @@ pub fn draft_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
     trim_barline_overhangs(&mut q, measure_len as i64);
     q.sort_by_key(|n| (n.start, n.pitch));
 
-    let (key_fifths, minor) = estimate_key(&notes);
+    let (key_fifths, minor) = relative_mode(&q, measure_len as i64, estimate_key(&notes));
     let mut arrange_velocity = 70;
     let (staves, spans): ([Vec<QNote>; 2], Vec<chords::ChordSpan>) = match s.accompaniment {
         None => {
@@ -875,7 +1032,13 @@ pub fn draft_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
             for (n, h) in q.iter().zip(hands) {
                 staves[h].push(*n);
             }
-            (staves, Vec::new())
+            // Chord symbols over the transcription, as on a pianist's sheet;
+            // none over a melody heard alone before the first bass (a pickup).
+            let ml = measure_len as i64;
+            let first_bass = q.iter().filter(|n| n.pitch < 60).map(|n| n.start.div_euclid(ml) * ml).min().unwrap_or(0);
+            let mut spans = chords::bridge_gaps(&chords::recognize(&q, ml, key_fifths, minor), ml);
+            spans.retain(|sp| sp.end > first_bass);
+            (staves, spans)
         }
         Some(Style::Cover) => {
             // With a separate melody source (Basic Pitch, for the piano model),
@@ -960,7 +1123,7 @@ pub fn draft_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
         .collect();
     draft.tidy();
     draft.measures = draft.measure_count();
-    draft
+    (draft, Some((grid, origin + shift)))
 }
 
 /// Spell `midi` with the alteration `alter` (a spelling the editor chose):

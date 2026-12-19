@@ -6,7 +6,7 @@ no WebView) for macOS, Windows, Linux, iOS and Android.
 
 Three kinds of sheet:
 
-- **Notes as played**: the transcription, notated for two hands.
+- **Notes as played**: the transcription, notated for two hands, with chord symbols.
 - **Piano cover**: for songs. The melody is picked out of the whole mix
   (`core/src/melody.rs`) and put in the right hand, harmonized with chord tones
   on its strong beats. Where the singer rests, the track's own figures (its top
@@ -75,7 +75,7 @@ Two transcription models, chosen in the toolbar ("Listen for"):
 | `core/src/audio.rs` | Decodes MP3, AAC/M4A, WAV, FLAC, OGG/Vorbis, ALAC, AIFF, CAF and the audio of MP4/MOV/MKV/WebM files (Symphonia), plus a windowed-sinc resampler |
 | `core/src/piano.rs` | Kong et al.'s piano transcription: a torchlibrosa-exact log-mel front end, 10 s segments with 1 s margins, the note model on ONNX Runtime (`ort`, feature `onnxruntime`, on by default) or on tract without it, and the regression post-processor (onset/offset peaks at sub-frame precision, velocities). The 40 MB f16 model is compiled in. |
 | `core/src/transcribe.rs` | Port of Spotify's Basic Pitch (model + polyphonic note decoder) on `tract-onnx`. The 230 KB model is compiled in. |
-| `core/src/score.rs` | Overtone clean-up, DP beat tracking, tempo octave choice, 3/4 vs 4/4 from bar-level repetition, downbeat from accents, Aarden–Essen key finding, quantization, hand separation, pitch spelling, notatable durations with ties |
+| `core/src/score.rs` | Overtone clean-up, DP beat tracking, tempo octave choice, 3/4 vs 4/4 from bar-level repetition, downbeat from accents and harmonic change, Aarden–Essen key finding (major or relative minor told apart by the tonic chord), quantization, hand separation, pitch spelling, notatable durations with ties |
 | `core/src/chords.rs` | Chord recognition (beat profiles against chord templates, with Viterbi smoothing that favours changes on downbeats), chord-symbol spelling by scale degree, the voice-led accompaniment styles, and the piano cover (melody harmonization, the song's bass groove) |
 | `core/src/melody.rs` | Melody extraction from a song's transcription: frame salience, a Viterbi path through pitches and rests, fragment merging, a register check |
 | `core/src/edit.rs` | The score editor: the draft (notes on the grid, chord symbols, key, meter, tempo), its commands, the selection and caret, the clipboard and undo |
@@ -150,6 +150,12 @@ Reproduce: `tools/maestro_fetch.py` range-reads just the excerpts (about 150 MB)
 - Chords (piano cover): on the same POP909 mixes against their chord annotations (mir_eval, by duration),
   major/minor accuracy is 0.84 from both transcriptions, 0.79 from the piano model's alone, 0.80 from
   Basic Pitch's alone.
+- Chords (notes as played): on the same ten POP909 songs rendered as solo piano (every track on a piano,
+  first 85 s), major/minor accuracy by duration is 0.92.
+- Against a pianist's own sheet: for a piano cover of BIGBANG's *Haru Haru* (3:13), notes as played matches
+  the cover's published sheet in key (E♭ minor, six flats), meter, tempo (♩ 125 against 126) and length
+  (101 bars), with the barlines in the same places; the chord symbols agree with the sheet's on 126 of the
+  128 beats of bars 1–32 (C♭maj7 | D♭ | E♭m | E♭m), and the melody's low sixteenths stay in the right hand.
 - Chords: the synthetic test's C | G | C | C | C | G7 | C comes out exactly. On real pieces the progressions are
   plausible (K.330 opens C F C/G G7 C; the Rachmaninoff motto A, G♯, C♯m). Very chromatic music gives noisy dim/sus chords.
 - Speed, 60 s of audio on 4 desktop cores: piano model 7–10 s (ONNX Runtime; 18 s on tract), Basic Pitch 2.5 s.
