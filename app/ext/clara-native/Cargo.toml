@@ -15,3 +15,8 @@ cpal = "0.16"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.app-sandbox" = true
+# The file picker: read the audio or video file the user chose.
+"com.apple.security.files.user-selected.read-only" = true

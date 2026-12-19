@@ -12,5 +12,12 @@
     "audio": true,
     "picker": true,
     "windows": true
-  }
+  },
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.music",
+      "ITSAppUsesNonExemptEncryption": false
+    }
+  },
+  "icon": "icon.png"
 }
