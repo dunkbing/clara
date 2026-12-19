@@ -55,6 +55,88 @@ test("transcribes a dropped file into a score", async () => {
   await app.waitUntil(() => notesHeard() === pianoNotes && !app.shows("id:stage"), { timeout: 60000 });
 }, 180000);
 
+test("edits the score", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.dropFiles("text:Turn a recording into piano sheet music", [FIXTURE]);
+  await app.waitFor("id:summary", { timeout: 120000 });
+  const summary = () => app.texts().find((t) => t.includes(" bars · ")) ?? "";
+  const inspector = () => app.texts().find((t) => t.includes("·") && (t.includes("hand") || t.includes("Caret"))) ?? "";
+  await app.press("id:edit");
+  expect(app.shows("id:editor")).toBe(true);
+  expect(app.enabled("id:undo")).toBe(false);
+
+  // The sheet is 1100 points wide with a staff space of 7: the first
+  // system's treble staff has its top line at y 63 and its middle at 77.
+  await app.press("id:cursor", { position: { x: 420, y: 77 } });
+  expect(inspector()).toContain("Caret at bar");
+  await app.press("id:bar-select");
+  expect(inspector()).toMatch(/notes|[A-G][♯♭]?\d/);
+  const selected = inspector();
+
+  // Up a semitone, then undone and redone.
+  await app.press("id:pitch-up");
+  expect(summary()).toContain(" · edited");
+  expect(app.enabled("id:undo")).toBe(true);
+  await app.press("id:undo");
+  expect(summary()).not.toContain(" · edited");
+  expect(inspector()).toBe(selected);
+  await app.press("id:redo");
+  expect(summary()).toContain(" · edited");
+
+  // Lengths, a hand and a deletion.
+  await app.press("id:len-8");
+  await app.press("id:hand");
+  await app.press("id:delete");
+  expect(inspector()).toContain("Caret at bar");
+
+  // A note put down with a click while adding notes.
+  await app.press("id:add-mode");
+  await app.press("id:len-4");
+  await app.press("id:cursor", { position: { x: 600, y: 70 } });
+  expect(inspector()).toMatch(/^[A-G][♯♭]?\d.* · bar \d+, beat [\d.]+ · .* · right hand/);
+  await app.press("id:add-mode");
+
+  // A chord symbol, the key, the meter and the tempo.
+  await app.clear("id:chord-input");
+  await app.type("id:chord-input", "Am7");
+  await app.press("id:chord-set");
+  expect(app.shows("id:edit-hint")).toBe(false);
+  await app.clear("id:key-input");
+  await app.type("id:key-input", "G major");
+  await app.press("id:key-set");
+  expect(summary()).toContain("G major · 4/4");
+  await app.press("id:transpose-up");
+  expect(summary()).toContain("A♭ major · 4/4");
+  await app.press("id:meter-down");
+  expect(summary()).toContain(" · 3/4 · ");
+  await app.clear("id:tempo-input");
+  await app.type("id:tempo-input", "90");
+  await app.press("id:tempo-set");
+  expect(summary()).toContain(" · ♩ 90 · ");
+  await app.clear("id:chord-input");
+  await app.type("id:chord-input", "H9");
+  await app.press("id:chord-set");
+  expect(app.shows("id:edit-hint")).toBe(true);
+  await app.screenshot("e2e-editor.png").catch(() => {});
+
+  // Edits are kept while another arrangement is shown.
+  await app.press("id:arrange-pop");
+  await app.waitUntil(() => summary().includes(" chords from "), { timeout: 20000 });
+  expect(summary()).not.toContain(" · edited");
+  await app.press("id:arrange-notes");
+  await app.waitUntil(() => !summary().includes(" chords from "), { timeout: 20000 });
+  expect(summary()).toContain("A♭ major · 3/4 · ♩ 90");
+  expect(summary()).toContain(" · edited");
+
+  // Notating it again from the recording can be undone too.
+  await app.press("text:Auto");
+  await app.waitUntil(() => summary().includes("C major · 4/4"), { timeout: 20000 });
+  await app.press("id:undo");
+  expect(summary()).toContain("A♭ major · 3/4 · ♩ 90");
+  await app.press("id:edit");
+  expect(app.shows("id:editor")).toBe(false);
+}, 180000);
+
 // Dropped rather than picked: a test's fake picker answers headless runs
 // only, and `nsh test --target linux` would wait on the real dialog.
 test("a file that is not audio shows an error", async () => {

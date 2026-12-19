@@ -40,6 +40,9 @@ pub enum Item {
         /// The event this glyph belongs to (for playback highlighting).
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<u32>,
+        /// A notehead's note ([`crate::edit::Note::id`], for the editor).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<u32>,
     },
     #[serde(rename = "l")]
     Line { x1: f32, y1: f32, x2: f32, y2: f32, w: f32 },
@@ -70,6 +73,35 @@ pub struct SystemBox {
     pub first_measure: u32,
 }
 
+/// A staff of a system, for placing notes by pointer: the y of its top
+/// line, and the diatonic step there (C4 = 28).
+#[derive(Debug, Clone, Serialize)]
+pub struct StaffBox {
+    pub system: usize,
+    pub staff: usize,
+    pub top: f32,
+    pub step: i32,
+}
+
+/// A point on a system's time line: the x where a tick is drawn (each
+/// column of events, and each barline).
+#[derive(Debug, Clone, Serialize)]
+pub struct Column {
+    pub system: usize,
+    pub x: f32,
+    pub tick: i64,
+}
+
+/// Where a chord symbol is drawn, and the tick it starts at.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChordBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub tick: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Sheet {
     pub width: f32,
@@ -80,6 +112,9 @@ pub struct Sheet {
     pub items: Vec<Item>,
     pub systems: Vec<SystemBox>,
     pub cursor: Vec<CursorStop>,
+    pub staves: Vec<StaffBox>,
+    pub columns: Vec<Column>,
+    pub chords: Vec<ChordBox>,
 }
 
 // Staff-space constants (Bravura engraving defaults).
@@ -176,6 +211,7 @@ struct NoteInfo {
     flipped: bool,
     midi: u8,
     tie_start: bool,
+    note: u32,
 }
 
 #[derive(Clone)]
@@ -227,6 +263,7 @@ fn analyse(score: &Score) -> (Vec<EventInfo>, Vec<Vec<usize>>) {
                             flipped: false,
                             midi: p.midi,
                             tie_start: p.tie_start,
+                            note: p.note,
                         }
                     })
                     .collect();
@@ -377,7 +414,11 @@ struct Painter {
 impl Painter {
     fn glyph(&mut self, g: Glyph, x: f32, y: f32, id: Option<u32>) {
         self.used.insert(g.name, g.path);
-        self.items.push(Item::Glyph { n: g.name, x: x * self.sp, y: y * self.sp, s: self.sp, sy: None, id });
+        self.items.push(Item::Glyph { n: g.name, x: x * self.sp, y: y * self.sp, s: self.sp, sy: None, id, note: None });
+    }
+    fn notehead(&mut self, g: Glyph, x: f32, y: f32, id: Option<u32>, note: u32) {
+        self.used.insert(g.name, g.path);
+        self.items.push(Item::Glyph { n: g.name, x: x * self.sp, y: y * self.sp, s: self.sp, sy: None, id, note: Some(note) });
     }
     fn glyph_scaled(&mut self, g: Glyph, x: f32, y: f32, sx: f32, sy: f32) {
         self.used.insert(g.name, g.path);
@@ -388,6 +429,7 @@ impl Painter {
             s: sx * self.sp,
             sy: Some(sy * self.sp),
             id: None,
+            note: None,
         });
     }
     fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, w: f32) {
@@ -539,6 +581,10 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
     }
 
     let mut system_boxes = Vec::new();
+    let mut staff_boxes: Vec<StaffBox> = Vec::new();
+    let mut columns: Vec<Column> = Vec::new();
+    let mut chord_boxes: Vec<ChordBox> = Vec::new();
+    let measure_len = score.measure_len() as i64;
     let mut event_pos: BTreeMap<u32, usize> = BTreeMap::new(); // event id -> infos index
     for (k, e) in infos.iter().enumerate() {
         event_pos.insert(e.ev.id, k);
@@ -551,6 +597,9 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
         let x_start = LEFT;
         let x_end = LEFT + content;
         system_boxes.push(SystemBox { y: (y0 - 3.0) * sp, height: (SYSTEM_H + 6.0) * sp, first_measure: m0 as u32 + 1 });
+        for staff in 0..2 {
+            staff_boxes.push(StaffBox { system: si, staff, top: (y0 + staff_top_offset(staff)) * sp, step: st.top_diatonic(staff) });
+        }
         system_ends.push(x_end);
 
         // Brace and start line.
@@ -624,6 +673,13 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
             let ml = &measures[m];
             let mw = ml.width * stretch;
             let measure_x = x;
+            let m_tick = m as i64 * measure_len;
+            columns.push(Column { system: si, x: measure_x * sp, tick: m_tick });
+            for &(off, cx, _) in &ml.columns {
+                if off > 0 || score.measures[m].staves.iter().any(|st| st.iter().any(|e| !e.measure_rest)) {
+                    columns.push(Column { system: si, x: (measure_x + cx * stretch + HEAD_W / 2.0) * sp, tick: m_tick + off as i64 });
+                }
+            }
             for k in 0..infos.len() {
                 if infos[k].measure != m {
                     continue;
@@ -642,8 +698,18 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
                 let cx = ml.columns.iter().filter(|col| col.0 <= c.offset).map(|col| col.1).last().unwrap_or(0.0);
                 let at = (measure_x + cx * stretch - 0.2).max(symbol_end + 0.6);
                 symbol_end = chord_symbol(&mut p, at, y0 - 2.9, &c.symbol);
+                chord_boxes.push(ChordBox {
+                    x: (at - 0.3) * sp,
+                    y: (y0 - 2.9 - 1.75) * sp,
+                    w: (symbol_end - at + 0.6) * sp,
+                    h: 2.3 * sp,
+                    tick: m as i64 * measure_len + c.offset as i64,
+                });
             }
             x += mw;
+            if m + 1 == m1 {
+                columns.push(Column { system: si, x: x * sp, tick: (m as i64 + 1) * measure_len });
+            }
             // Barline (final double bar at the very end).
             if m + 1 == n_measures {
                 p.line(x - 0.9, y0, x - 0.9, y0 + SYSTEM_H, BARLINE);
@@ -765,7 +831,7 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
         for n in &e.notes {
             let y = top + st.step_y(e.staff, n.d);
             let hx = if n.flipped { e.x + flip_dx } else { e.x };
-            p.glyph(head, hx, y, id);
+            p.notehead(head, hx, y, id, n.note);
             // Ledger lines.
             let top_d = st.top_diatonic(e.staff);
             let bottom_d = top_d - 8;
@@ -861,7 +927,18 @@ pub fn engrave(score: &Score, layout: &Layout) -> Sheet {
 
     let n_systems = systems_ranges.len().max(1);
     let height = (top_margin + n_systems as f32 * (SYSTEM_H + SYSTEM_GAP) + 1.0) * sp;
-    Sheet { width: layout.width, height, staff_space: sp, glyphs: p.used, items: p.items, systems: system_boxes, cursor }
+    Sheet {
+        width: layout.width,
+        height,
+        staff_space: sp,
+        glyphs: p.used,
+        items: p.items,
+        systems: system_boxes,
+        cursor,
+        staves: staff_boxes,
+        columns,
+        chords: chord_boxes,
+    }
 }
 
 /// Render a sheet as a standalone SVG document (for export and tests).
@@ -873,7 +950,7 @@ pub fn to_svg(sheet: &Sheet, highlight: &[u32]) -> String {
     );
     for item in &sheet.items {
         match item {
-            Item::Glyph { n, x, y, s, sy, id } => {
+            Item::Glyph { n, x, y, s, sy, id, .. } => {
                 let fill = if id.map(|i| highlight.contains(&i)).unwrap_or(false) { "#d33" } else { "#111" };
                 out += &format!(
                     "<path transform=\"translate({x:.2} {y:.2}) scale({s:.3} {sy:.3})\" fill=\"{fill}\" d=\"{d}\"/>",

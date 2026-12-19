@@ -43,6 +43,16 @@ pub fn stop() {
 /// Start playing from `from` seconds on a thread of its own.
 pub fn play(from: f64) -> Result<(), String> {
     let samples = SAMPLES.lock().unwrap().clone().ok_or("Nothing to play yet.")?;
+    start(samples, from, true)
+}
+
+/// Play a short sound (a note being edited), leaving the score's samples
+/// and playback position as they are.
+pub fn audition(samples: Vec<f32>) -> Result<(), String> {
+    start(Arc::new(samples), 0.0, false)
+}
+
+fn start(samples: Arc<Vec<f32>>, from: f64, track: bool) -> Result<(), String> {
     stop();
     let generation = GENERATION.load(Ordering::SeqCst);
     let host = cpal::default_host();
@@ -51,16 +61,20 @@ pub fn play(from: f64) -> Result<(), String> {
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.config();
     STOP.store(false, Ordering::SeqCst);
-    POSITION.store(from.max(0.0).to_bits(), Ordering::Relaxed);
-    PLAYING.store(true, Ordering::SeqCst);
+    if track {
+        POSITION.store(from.max(0.0).to_bits(), Ordering::Relaxed);
+        PLAYING.store(true, Ordering::SeqCst);
+    }
+    let played = Arc::new(AtomicU64::new(0f64.to_bits()));
+    let heard = played.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let stream = match format {
-            SampleFormat::F32 => output_stream::<f32>(&device, &config, samples.clone(), from),
-            SampleFormat::I16 => output_stream::<i16>(&device, &config, samples.clone(), from),
-            SampleFormat::U16 => output_stream::<u16>(&device, &config, samples.clone(), from),
-            SampleFormat::I32 => output_stream::<i32>(&device, &config, samples.clone(), from),
-            SampleFormat::F64 => output_stream::<f64>(&device, &config, samples.clone(), from),
+            SampleFormat::F32 => output_stream::<f32>(&device, &config, samples.clone(), from, heard.clone()),
+            SampleFormat::I16 => output_stream::<i16>(&device, &config, samples.clone(), from, heard.clone()),
+            SampleFormat::U16 => output_stream::<u16>(&device, &config, samples.clone(), from, heard.clone()),
+            SampleFormat::I32 => output_stream::<i32>(&device, &config, samples.clone(), from, heard.clone()),
+            SampleFormat::F64 => output_stream::<f64>(&device, &config, samples.clone(), from, heard.clone()),
             other => Err(format!("The speaker's sample format ({other}) is not supported.")),
         };
         let stream = match stream.and_then(|s| s.play().map(|_| s).map_err(|e| format!("The speaker did not start: {e}"))) {
@@ -69,17 +83,23 @@ pub fn play(from: f64) -> Result<(), String> {
                 s
             }
             Err(e) => {
-                PLAYING.store(false, Ordering::SeqCst);
+                if track {
+                    PLAYING.store(false, Ordering::SeqCst);
+                }
                 let _ = tx.send(Err(e));
                 return;
             }
         };
         let total = samples.len() as f64 / clara_core::synth::SAMPLE_RATE as f64;
-        while !STOP.load(Ordering::Relaxed) && position() < total && GENERATION.load(Ordering::SeqCst) == generation {
+        let at = || f64::from_bits(played.load(Ordering::Relaxed));
+        while !STOP.load(Ordering::Relaxed) && at() < total && GENERATION.load(Ordering::SeqCst) == generation {
+            if track {
+                POSITION.store(at().to_bits(), Ordering::Relaxed);
+            }
             thread::sleep(Duration::from_millis(15));
         }
         drop(stream);
-        if GENERATION.load(Ordering::SeqCst) == generation {
+        if track && GENERATION.load(Ordering::SeqCst) == generation {
             PLAYING.store(false, Ordering::SeqCst);
         }
     });
@@ -91,6 +111,7 @@ fn output_stream<T>(
     config: &cpal::StreamConfig,
     samples: Arc<Vec<f32>>,
     from: f64,
+    played: Arc<AtomicU64>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -116,7 +137,7 @@ where
                         *out = T::from_sample(v);
                     }
                 }
-                POSITION.store((at / source_rate).to_bits(), Ordering::Relaxed);
+                played.store((at / source_rate).to_bits(), Ordering::Relaxed);
             },
             |e| eprintln!("clara: speaker error: {e}"),
             None,

@@ -1,25 +1,22 @@
 // Clara: put in an audio or video file, get playable piano sheet music.
 // Everything (decoding, transcription, notation, playback) runs on this
 // device in Rust (`ext/clara-native`, `../core`); this file is the UI.
-import { Canvas, computed, effect, ErrorBoundary, mount, platform, Scroll, signal, Text, View, type ScrollRef } from "nsh";
+import { Canvas, computed, effect, ErrorBoundary, mount, platform, Scroll, signal, Text, View, type PressEvent, type ScrollRef } from "nsh";
 import { Window } from "nsh/desktop";
 import { Scribe } from "clara-native";
 
-import { clock, drawCursor, drawSheet, keyName, prepare, stopAt, stopNear, type Prepared, type Summary } from "./src/sheet";
+import { clock, drawCursor, drawEditing, drawSheet, keyName, prepare, stopAt, stopNear, type Prepared, type Summary } from "./src/sheet";
+import { EditorPanel, editing, editState, pressSheet, ghost, hover } from "./src/editor";
+import { busy, error, notice, play, playing, position, stop, summary } from "./src/state";
 
 const INK = "#1b1b1f";
 const ACCENT = "#c2410c";
+const EDIT_COLOR = "#2563eb";
 
-const summary = signal<Summary | null>(null);
-const busy = signal(false);
 const stage = signal("");
 const progress = signal(0);
-const error = signal("");
-const playing = signal(false);
-const position = signal(0);
 const areaWidth = signal(0);
 const dragOver = signal(false);
-const notice = signal("");
 
 let scroll: ScrollRef | undefined;
 
@@ -87,34 +84,6 @@ async function onDrop(e: { uris: string[]; files: { file: File | null; name: str
     const bytes = new Uint8Array(await dropped.file.arrayBuffer());
     return job(() => Scribe.transcribeBytes(dropped.name, bytes));
   }
-}
-
-let poll: ReturnType<typeof setInterval> | undefined;
-
-async function play(from = position()) {
-  const total = summary()?.seconds ?? 0;
-  if (from >= total - 0.05) from = 0;
-  try {
-    await Scribe.play(from);
-  } catch (e) {
-    error.set(e instanceof Error ? e.message : String(e));
-    return;
-  }
-  playing.set(true);
-  clearInterval(poll);
-  poll = setInterval(() => {
-    position.set(Scribe.position());
-    if (!Scribe.playing()) {
-      clearInterval(poll);
-      playing.set(false);
-    }
-  }, 40);
-}
-
-async function stop() {
-  clearInterval(poll);
-  Scribe.stop();
-  playing.set(false);
 }
 
 async function rescore(tempo: number, meter: number) {
@@ -223,6 +192,7 @@ function Toolbar() {
             <Pill label="MusicXML" disabled={busy()} onPress={() => save("musicxml")} />
             <Pill label="MIDI" disabled={busy()} onPress={() => save("midi")} />
             <Pill label="SVG" disabled={busy()} onPress={() => save("svg")} />
+            <Pill testID="edit" label={editing() ? "Done editing" : "Edit score"} selected={editing()} disabled={busy()} onPress={() => editing.set(!editing())} />
           </>
         )}
       </If>
@@ -266,7 +236,7 @@ function StatusLine() {
       <If when={!busy() && !failure() ? summary() : null}>
         {(s) => (
           <Text testID="summary" class="text-sm text-muted-foreground">
-            {`${keyName(s().keyFifths, s().minor)} · ${s().meter}/4 · ♩ ${s().tempo} · ${s().measures} bars · ${s().arrangement === "notes" ? "" : `${s().arrangement === "cover" ? "melody and " : ""}${s().chords} chords from `}${s().notes} notes heard · ${clock(position())} / ${clock(s().seconds)}`}
+            {`${keyName(s().keyFifths, s().minor)} · ${s().meter}/4 · ♩ ${s().tempo} · ${s().measures} bars · ${s().arrangement === "notes" ? "" : `${s().arrangement === "cover" ? "melody and " : ""}${s().chords} chords from `}${s().notes} notes heard${s().edited ? " · edited" : ""} · ${clock(position())} / ${clock(s().seconds)}`}
           </Text>
         )}
       </If>
@@ -314,14 +284,22 @@ function SheetView() {
                 draw={(cx) => {
                   const i = stopAt(p().sheet.cursor, position());
                   if (playing() || position() > 0) drawCursor(cx, p(), p().sheet.cursor[i], ACCENT);
+                  const st = editState();
+                  if (editing() && st) drawEditing(cx, p(), st.selection, st.selection.length ? null : st.caret, ghost(p()), EDIT_COLOR);
                 }}
-                onStartShouldSetResponder={() => true}
-                onResponderRelease={(e) => {
-                  const hit = stopNear(p(), e.locationX, e.locationY);
+                onPress={(e: PressEvent) => {
+                  const hit = stopNear(p(), e.position.x, e.position.y);
+                  if (editing()) {
+                    pressSheet(p(), e);
+                    if (hit && !playing()) position.set(hit.time);
+                    return;
+                  }
                   if (!hit) return;
                   position.set(hit.time);
                   if (playing()) play(hit.time);
                 }}
+                onMouseMove={(e) => hover.set(editing() ? e.position : null)}
+                onMouseLeave={() => hover.set(null)}
               />
             </View>
           </View>
@@ -345,6 +323,9 @@ function App() {
       <Toolbar />
       <If when={summary()}>
         <ArrangementBar />
+      </If>
+      <If when={summary() && editing()}>
+        <EditorPanel busy={busy} />
       </If>
       <StatusLine />
       <If when={summary()} else={<EmptyState />}>

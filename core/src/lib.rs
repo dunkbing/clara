@@ -10,6 +10,7 @@ pub mod chords;
 pub mod engrave;
 pub mod export;
 pub mod glyphs;
+pub mod edit;
 pub mod melody;
 pub mod piano;
 pub mod score;

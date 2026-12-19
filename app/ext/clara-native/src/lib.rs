@@ -14,6 +14,7 @@ use nsh_core::picker::{FilePickRequest, PickedStatus};
 use nsh_core::prelude::*;
 use clara_core::chords::Style;
 use clara_core::audio::Audio;
+use clara_core::edit::{Command, Editor};
 use clara_core::{engrave, export, score, synth, transcribe, Model};
 
 mod player;
@@ -41,7 +42,24 @@ struct Session {
     melody: Option<Vec<transcribe::NoteEvent>>,
     duration: f64,
     settings: score::ScoreSettings,
+    /// The score as the editor has it, with its undo history.
+    editor: Editor,
+    /// `editor`'s draft laid out (engraved, played and exported).
     score: score::Score,
+    /// Edited drafts of the other arrangements, to come back to.
+    kept: Vec<(Option<Style>, Editor)>,
+    /// The playback samples are out of date (rendered again on play).
+    stale: bool,
+}
+
+impl Session {
+    /// Lay the draft out again after it changed; playback is rendered again
+    /// when next played.
+    fn refresh(&mut self) {
+        self.score = self.editor.draft.score();
+        self.stale = true;
+        player::set_samples(None);
+    }
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -77,7 +95,7 @@ fn hear_melody(audio: &Audio, from: f32, to: f32) -> Result<Vec<transcribe::Note
         .map_err(|e| e.to_string())
 }
 
-type Heard = (Vec<transcribe::NoteEvent>, Option<Vec<transcribe::NoteEvent>>, score::ScoreSettings, score::Score);
+type Heard = (Vec<transcribe::NoteEvent>, Option<Vec<transcribe::NoteEvent>>, score::ScoreSettings, clara_core::edit::Draft);
 
 /// Transcribe `audio` with `model` and notate it, reporting progress.
 fn listen(audio: &Audio, model: Model) -> Result<Heard, String> {
@@ -93,16 +111,25 @@ fn listen(audio: &Audio, model: Model) -> Result<Heard, String> {
     let melody = if both { Some(hear_melody(audio, split, 0.93)?) } else { None };
     set_stage("Writing the score", 0.94);
     let settings = score::ScoreSettings { accompaniment: style, ..model.score_settings() };
-    let sc = score::build_with_melody(&notes, melody.as_deref(), &settings);
-    set_stage("Preparing playback", 0.97);
-    player::set_samples(Some(synth::render(&export::score_notes(&sc), synth::SAMPLE_RATE)));
-    Ok((notes, melody, settings, sc))
+    let draft = score::draft_with_melody(&notes, melody.as_deref(), &settings);
+    Ok((notes, melody, settings, draft))
 }
 
-fn rebuild(s: &mut Session) -> String {
-    s.score = score::build_with_melody(&s.notes, s.melody.as_deref(), &s.settings);
-    player::set_samples(Some(synth::render(&export::score_notes(&s.score), synth::SAMPLE_RATE)));
+/// Write the score again from the transcription (a new tempo or meter, or
+/// another model's notes), as a step undo takes back.
+fn rebuild(s: &mut Session, label: &str) -> String {
+    let draft = score::draft_with_melody(&s.notes, s.melody.as_deref(), &s.settings);
+    s.editor.replace(label, draft);
+    s.refresh();
     summary(s)
+}
+
+/// Render the playback samples if the score changed since.
+fn ensure_samples(s: &mut Session) {
+    if s.stale || !player::has_samples() {
+        player::set_samples(Some(synth::render(&export::score_notes(&s.score), synth::SAMPLE_RATE)));
+        s.stale = false;
+    }
 }
 
 fn summary(s: &Session) -> String {
@@ -119,6 +146,7 @@ fn summary(s: &Session) -> String {
         "arrangement": s.score.accompaniment.unwrap_or("notes"),
         "chords": s.score.chords.len(),
         "model": model_name(s.model),
+        "edited": s.editor.edited,
     })
     .to_string()
 }
@@ -129,13 +157,18 @@ fn run_pipeline(name: String, bytes: Vec<u8>) -> Result<String, String> {
     set_stage("Reading audio", 0.02);
     let audio = clara_core::audio::decode(bytes, ext.as_deref()).map_err(|e| e.to_string())?;
     let model = *MODEL.lock().unwrap();
-    let (notes, melody, settings, sc) = listen(&audio, model)?;
+    let (notes, melody, settings, draft) = listen(&audio, model)?;
     let title = std::path::Path::new(&name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .replace(['_', '-'], " ");
-    let session = Session { title, duration: audio.duration(), audio, model, notes, melody, settings, score: sc };
+    let score = draft.score();
+    let editor = Editor::new(draft);
+    let mut session =
+        Session { title, duration: audio.duration(), audio, model, notes, melody, settings, editor, score, kept: Vec::new(), stale: true };
+    set_stage("Preparing playback", 0.97);
+    ensure_samples(&mut session);
     let out = summary(&session);
     *SESSION.lock().unwrap() = Some(session);
     set_stage("Done", 1.0);
@@ -171,6 +204,11 @@ fn safe_name(title: &str) -> String {
     let s: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
     let s = s.trim().to_string();
     if s.is_empty() { "score".into() } else { s }
+}
+
+fn edit_result(s: &Session, changed: bool) -> String {
+    let summary: serde_json::Value = serde_json::from_str(&summary(s)).unwrap_or_default();
+    serde_json::json!({ "state": s.editor.state(), "changed": changed, "summary": summary }).to_string()
 }
 
 /// Offline audio/video to piano sheet music.
@@ -238,7 +276,7 @@ impl Scribe {
             let s = guard.as_mut().ok_or("No score yet.")?;
             s.settings.tempo_bpm = (tempo > 0.0).then_some(tempo as f32);
             s.settings.beats_per_measure = (meter > 0).then_some(meter as u8);
-            Ok(rebuild(s))
+            Ok(rebuild(s, "Tempo and meter"))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -272,8 +310,22 @@ impl Scribe {
             if melody.is_some() {
                 s.melody = melody;
             }
+            let current = s.settings.accompaniment;
             s.settings.accompaniment = style;
-            let out = rebuild(s);
+            // Keep this arrangement's edits to come back to; take up the
+            // new one's where it was edited before.
+            let fresh = || Editor::new(score::draft_with_melody(&s.notes, s.melody.as_deref(), &s.settings));
+            let next = match s.kept.iter().position(|(k, _)| *k == style) {
+                Some(i) => s.kept.remove(i).1,
+                None => fresh(),
+            };
+            let previous = std::mem::replace(&mut s.editor, next);
+            if previous.edited {
+                s.kept.retain(|(k, _)| *k != current);
+                s.kept.push((current, previous));
+            }
+            s.refresh();
+            let out = summary(s);
             set_stage("Done", 1.0);
             Ok(out)
         })
@@ -295,10 +347,14 @@ impl Scribe {
                 Some(s) => return Ok(summary(s)),
                 None => return Ok(String::new()),
             };
-            let (notes, melody, settings, sc) = listen(&audio, model)?;
+            let (notes, melody, settings, draft) = listen(&audio, model)?;
             let mut guard = SESSION.lock().unwrap();
             let s = guard.as_mut().ok_or("No score yet.")?;
-            (s.model, s.notes, s.melody, s.settings, s.score) = (model, notes, melody, settings, sc);
+            (s.model, s.notes, s.melody, s.settings) = (model, notes, melody, settings);
+            s.editor.replace("Listen again", draft);
+            // Kept edits were of the other model's notes.
+            s.kept.clear();
+            s.refresh();
             set_stage("Done", 1.0);
             Ok(summary(s))
         })
@@ -313,10 +369,56 @@ impl Scribe {
 
     /// Plays the score from `from` seconds (the synthesized piano).
     pub async fn play(from: f64) -> Result<(), String> {
-        if !player::has_samples() {
-            return Err("Nothing to play yet.".into());
+        blocking(move || {
+            {
+                let mut guard = SESSION.lock().unwrap();
+                let s = guard.as_mut().ok_or("Nothing to play yet.")?;
+                ensure_samples(s);
+            }
+            player::play(from)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Edits the score: `command` is an editor command as JSON (`{"op":
+    /// "pitch", "by": 1}`, see `clara_core::edit::Command`). Resolves to
+    /// JSON: the editor's `state`, whether the notes `changed` (engrave
+    /// again) and the score's `summary`.
+    pub fn edit(command: String) -> Result<String, String> {
+        let cmd: Command = serde_json::from_str(&command).map_err(|e| format!("Not an editor command: {e}"))?;
+        let mut guard = SESSION.lock().unwrap();
+        let s = guard.as_mut().ok_or("No score yet.")?;
+        let changed = s.editor.apply(cmd)?;
+        if changed {
+            player::stop();
+            s.refresh();
         }
-        blocking(move || player::play(from)).await.map_err(|e| e.to_string())?
+        Ok(edit_result(s, changed))
+    }
+
+    /// The editor's state as `edit` gives it, with nothing changed.
+    pub fn edit_state() -> Result<String, String> {
+        let guard = SESSION.lock().unwrap();
+        let s = guard.as_ref().ok_or("No score yet.")?;
+        Ok(edit_result(s, false))
+    }
+
+    /// Plays the selected notes briefly (hearing a note as it is edited).
+    pub async fn audition() -> Result<(), String> {
+        let notes: Vec<(f64, f64, u8, u8)> = {
+            let guard = SESSION.lock().unwrap();
+            let Some(s) = guard.as_ref() else { return Ok(()) };
+            let selected: Vec<&clara_core::edit::Note> =
+                s.editor.draft.notes.iter().filter(|n| s.editor.selection.contains(&n.id)).collect();
+            let first = selected.iter().map(|n| n.start).min();
+            // The first chord of the selection.
+            selected.iter().filter(|n| Some(n.start) == first).take(10).map(|n| (0.0, 0.5, n.pitch, n.velocity.max(60))).collect()
+        };
+        if notes.is_empty() || player::playing() {
+            return Ok(());
+        }
+        blocking(move || player::audition(synth::render(&notes, synth::SAMPLE_RATE))).await.map_err(|e| e.to_string())?
     }
 
     /// Stops playback.

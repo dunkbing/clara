@@ -5,6 +5,7 @@
 use serde::Serialize;
 
 use crate::chords::{self, GridNote, Style, Symbol};
+use crate::edit::{Draft, Note};
 use crate::melody;
 use crate::transcribe::NoteEvent;
 
@@ -139,6 +140,8 @@ pub struct Pitch {
     pub tie_start: bool,
     /// Tied from the previous event.
     pub tie_stop: bool,
+    /// The editor's note this is (or is a tied piece of): [`Note::id`].
+    pub note: u32,
 }
 
 impl Pitch {
@@ -314,13 +317,6 @@ impl BeatGrid {
         i as f64 + (t - b[i]) / (b[i + 1] - b[i])
     }
 
-    /// The time of a continuous beat position (the inverse of `position`).
-    fn time(&self, beat: f64) -> f64 {
-        let b = &self.times;
-        let last = b.len() - 1;
-        let i = (beat.floor().max(0.0) as usize).min(last - 1);
-        b[i] + (beat - i as f64) * (b[i + 1] - b[i])
-    }
 }
 
 /// The phase (a time) that best aligns a straight beat grid of period `p` s.
@@ -826,20 +822,15 @@ pub fn build(notes: &[NoteEvent], s: &ScoreSettings) -> Score {
 /// `build`, with the notes a cover's melody is taken from when they are not
 /// `notes` (the piano model hears a song's voice poorly; Basic Pitch well).
 pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s: &ScoreSettings) -> Score {
+    draft_with_melody(notes, melody_source, s).score()
+}
+
+/// What `build_with_melody` engraves, as notes on the grid the editor can
+/// change ([`Draft`]).
+pub fn draft_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s: &ScoreSettings) -> Draft {
     let raw = notes;
     let notes = clean(notes, s);
-    let empty = || Score {
-        tempo_bpm: s.tempo_bpm.unwrap_or(100.0),
-        beats_per_measure: s.beats_per_measure.unwrap_or(4),
-        beat_unit: 4,
-        divisions: DIVISIONS,
-        key_fifths: 0,
-        minor: false,
-        lower_treble: false,
-        measures: Vec::new(),
-        chords: Vec::new(),
-        accompaniment: s.accompaniment.map(Style::name),
-    };
+    let empty = || Draft::new(s.tempo_bpm.unwrap_or(100.0), s.beats_per_measure.unwrap_or(4), 0, false, s.accompaniment);
     if notes.is_empty() {
         return empty();
     }
@@ -876,6 +867,7 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
     q.sort_by_key(|n| (n.start, n.pitch));
 
     let (key_fifths, minor) = estimate_key(&notes);
+    let mut arrange_velocity = 70;
     let (staves, spans): ([Vec<QNote>; 2], Vec<chords::ChordSpan>) = match s.accompaniment {
         None => {
             let hands = separate_hands(&q, s.split_pitch);
@@ -941,30 +933,70 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
             let mut v: Vec<u8> = q.iter().map(|n| n.velocity).collect();
             v.sort_unstable();
             let velocity = v[v.len() / 2].clamp(55, 90);
+            arrange_velocity = velocity;
             (chords::arrange(&spans, style, measure_len as i64, velocity), spans)
         }
     };
-    let per_staff: [Vec<&QNote>; 2] = [staves[0].iter().collect(), staves[1].iter().collect()];
+    // One length per chord, up to the next onset, as the sheet shows them;
+    // leading measures empty in both hands are dropped.
+    let mut draft = Draft::new(tempo_bpm, bpm, key_fifths, minor, s.accompaniment);
+    draft.velocity = arrange_velocity;
+    let ml = measure_len as i64;
+    let first = staves.iter().flatten().map(|n| n.start).min().unwrap_or(0);
+    let shift = first.div_euclid(ml) * ml;
+    for (staff, list) in staves.iter().enumerate() {
+        let mut sorted: Vec<&QNote> = list.iter().collect();
+        sorted.sort_by_key(|n| (n.start, n.pitch));
+        for (start, len, pitches) in staff_spans(&sorted) {
+            for (pitch, velocity) in pitches {
+                draft.add_note(staff as u8, start - shift, len, pitch, velocity);
+            }
+        }
+    }
+    draft.chords = spans
+        .iter()
+        .filter(|sp| sp.end - shift > 0)
+        .map(|sp| chords::ChordSpan { start: (sp.start - shift).max(0), end: sp.end - shift, chord: sp.chord })
+        .collect();
+    draft.tidy();
+    draft.measures = draft.measure_count();
+    draft
+}
 
-    let lh_high = per_staff[1].iter().filter(|n| n.pitch >= 57).count();
-    let lower_treble = !per_staff[1].is_empty() && lh_high as f64 >= per_staff[1].len() as f64 * 0.8;
-    let end = staves.iter().flatten().map(|n| n.start + n.dur).max().unwrap_or(0);
-    let n_measures = ((end as f64 / measure_len as f64).ceil() as usize).max(1);
+/// Spell `midi` with the alteration `alter` (a spelling the editor chose):
+/// the letter it makes, or `None` past a single sharp or flat.
+pub fn spell_with(midi: u8, alter: i8) -> Option<(u8, i8, i8)> {
+    let pc = midi as i32 - alter as i32;
+    let step = NATURAL_PC.iter().position(|&n| (n as i32 - pc).rem_euclid(12) == 0)?;
+    let octave = ((midi as i32 - alter as i32 - NATURAL_PC[step] as i32).div_euclid(12) - 1) as i8;
+    Some((step as u8, alter, octave))
+}
+
+/// Lay out a draft as measures of events: chords and rests split at
+/// barlines into notatable values and tied across them.
+pub(crate) fn layout(d: &Draft) -> Score {
+    let measure_len = d.measure_len() as u32;
+    let key_fifths = d.key_fifths;
+    let minor = d.minor;
+    let spd = 60.0 / d.tempo_bpm as f64 / DIVISIONS as f64;
+    let lh: Vec<&Note> = d.notes.iter().filter(|n| n.staff == 1).collect();
+    let lh_high = lh.iter().filter(|n| n.pitch >= 57).count();
+    let lower_treble = !lh.is_empty() && lh_high as f64 >= lh.len() as f64 * 0.8;
+    let n_measures = d.measure_count();
     let total = n_measures as i64 * measure_len as i64;
-    let spd = 60.0 / tempo_bpm as f64 / DIVISIONS as f64;
 
     let mut measures: Vec<Measure> = (0..n_measures)
         .map(|i| Measure { number: i as u32 + 1, staves: [Vec::new(), Vec::new()] })
         .collect();
     let mut next_id = 0u32;
     let symbols: Vec<(&chords::ChordSpan, Symbol)> =
-        spans.iter().map(|span| (span, Symbol::new(&span.chord, key_fifths, minor))).collect();
+        d.chords.iter().map(|span| (span, Symbol::new(&span.chord, key_fifths, minor))).collect();
 
-    for (staff, staff_notes) in per_staff.iter().enumerate() {
+    for staff in 0..2u8 {
         // Fill the timeline with chords and rests.
-        let mut timeline: Vec<Span> = Vec::new();
+        let mut timeline: Vec<(i64, i64, Vec<&Note>)> = Vec::new();
         let mut cursor = 0i64;
-        for (start, len, pitches) in staff_spans(staff_notes) {
+        for (start, len, group) in d.chords_of(staff) {
             if start > cursor {
                 timeline.push((cursor, start - cursor, Vec::new()));
             }
@@ -973,7 +1005,7 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
             if len <= 0 {
                 continue;
             }
-            timeline.push((start, len, pitches));
+            timeline.push((start, len, group));
             cursor = start + len;
         }
         if cursor < total {
@@ -981,7 +1013,7 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
         }
 
         // Split at barlines and into notatable pieces, tying notes across them.
-        for (start, len, pitches) in timeline {
+        for (start, len, group) in timeline {
             let mut pieces: Vec<(usize, u32, u32, u8, u8)> = Vec::new();
             let mut pos = start;
             let stop = start + len;
@@ -1000,24 +1032,28 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
                 let abs = m as u32 * measure_len + offset;
                 // In an accompaniment, spell chord tones as the chord names them.
                 let chord = symbols.iter().find(|(span, _)| span.start <= abs as i64 && (abs as i64) < span.end);
-                let notes: Vec<Pitch> = pitches
+                let notes: Vec<Pitch> = group
                     .iter()
-                    .map(|&(midi, velocity)| {
-                        let (step, alter, octave) = chord
-                            .and_then(|(span, sym)| chords::spell_tone(midi, &span.chord, sym))
+                    .map(|n| {
+                        let midi = n.pitch;
+                        let (step, alter, octave) = n
+                            .alter
+                            .and_then(|a| spell_with(midi, a))
+                            .or_else(|| chord.and_then(|(span, sym)| chords::spell_tone(midi, &span.chord, sym)))
                             .unwrap_or_else(|| spell(midi, key_fifths, minor));
                         Pitch {
                             midi,
                             step,
                             alter,
                             octave,
-                            velocity,
+                            velocity: n.velocity,
                             tie_start: k + 1 < n_pieces,
                             tie_stop: k > 0,
+                            note: n.id,
                         }
                     })
                     .collect();
-                measures[m].staves[staff].push(Event {
+                measures[m].staves[staff as usize].push(Event {
                     id: next_id,
                     offset,
                     duration,
@@ -1053,38 +1089,24 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
         }
     }
 
-    // Drop leading measures that are empty in both hands.
-    let first_full = measures
+    let chords: Vec<ChordAt> = symbols
         .iter()
-        .position(|m| m.staves.iter().any(|s| s.iter().any(|e| !e.notes.is_empty())))
-        .unwrap_or(0);
-    let chords: Vec<ChordAt> = spans
-        .iter()
-        .filter_map(|span| {
+        .filter(|(span, _)| span.start < total)
+        .map(|(span, symbol)| {
             let m = (span.start / measure_len as i64) as usize;
-            let measure = m.checked_sub(first_full)?;
-            let symbol = Symbol::new(&span.chord, key_fifths, minor);
-            let text = symbol.text();
-            let seconds = grid.time((span.start + origin) as f64 / DIVISIONS as f64);
-            Some(ChordAt { measure, offset: (span.start - m as i64 * measure_len as i64) as u32, seconds, symbol, text })
+            ChordAt {
+                measure: m,
+                offset: (span.start - m as i64 * measure_len as i64) as u32,
+                seconds: span.start as f64 * spd,
+                symbol: symbol.clone(),
+                text: symbol.text(),
+            }
         })
         .collect();
-    if first_full > 0 {
-        let shift = first_full as f64 * measure_len as f64 * spd;
-        measures.drain(..first_full);
-        for (i, m) in measures.iter_mut().enumerate() {
-            m.number = i as u32 + 1;
-            for st in m.staves.iter_mut() {
-                for e in st.iter_mut() {
-                    e.time -= shift;
-                }
-            }
-        }
-    }
 
     Score {
-        tempo_bpm,
-        beats_per_measure: bpm,
+        tempo_bpm: d.tempo_bpm,
+        beats_per_measure: d.beats_per_measure,
         beat_unit: 4,
         divisions: DIVISIONS,
         key_fifths,
@@ -1092,7 +1114,7 @@ pub fn build_with_melody(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]
         lower_treble,
         measures,
         chords,
-        accompaniment: s.accompaniment.map(Style::name),
+        accompaniment: d.style.map(Style::name),
     }
 }
 

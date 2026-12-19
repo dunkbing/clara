@@ -111,7 +111,7 @@ impl Chord {
 }
 
 /// A chord over a span of the grid (divisions from the grid origin).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChordSpan {
     pub start: i64,
     pub end: i64,
@@ -439,6 +439,56 @@ impl Symbol {
         }
         s
     }
+}
+
+/// A pitch class from a note name as people type it: "C", "F#", "Bb", "E♭".
+/// Returns the pitch class and the rest of the text.
+pub fn parse_note_name(text: &str) -> Option<(u8, &str)> {
+    let mut chars = text.char_indices();
+    let (_, letter) = chars.next()?;
+    let natural = match letter.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let mut pc = natural as i32;
+    let mut rest = &text[letter.len_utf8()..];
+    for (sym, by) in [("#", 1), ("♯", 1), ("b", -1), ("♭", -1)] {
+        if let Some(r) = rest.strip_prefix(sym) {
+            pc += by;
+            rest = r;
+            break;
+        }
+    }
+    Some((pc.rem_euclid(12) as u8, rest))
+}
+
+/// A chord from its symbol as people type it: "Am7", "F#", "Bbmaj7",
+/// "Gsus4", "C/E", "Bdim", "Cmin", "C-7", "CM7".
+pub fn parse_chord(text: &str) -> Option<Chord> {
+    let text = text.trim();
+    let (body, bass) = match text.split_once('/') {
+        Some((b, bass)) => (b, Some(parse_note_name(bass.trim()).filter(|(_, r)| r.is_empty())?.0)),
+        None => (text, None),
+    };
+    let (root, suffix) = parse_note_name(body.trim())?;
+    let quality = match suffix.trim() {
+        "" | "maj" | "M" | "major" => Quality::Major,
+        "m" | "min" | "-" | "minor" => Quality::Minor,
+        "7" | "dom7" => Quality::Dominant7,
+        "maj7" | "M7" | "Δ" | "Δ7" | "ma7" => Quality::Major7,
+        "m7" | "min7" | "-7" => Quality::Minor7,
+        "dim" | "°" | "o" | "dim7" | "°7" | "o7" => Quality::Diminished,
+        "sus4" | "sus" => Quality::Sus4,
+        _ => return None,
+    };
+    let bass = bass.filter(|&b| b != root);
+    Some(Chord { root, quality, bass })
 }
 
 // ------------------------------------------------------------ arrangement
