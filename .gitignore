@@ -1,0 +1,12 @@
+/target/
+/out/
+/.venv/
+app/.nsh/
+app/target/
+app/ext/*/target/
+app/e2e-*.png
+tools/Bravura.otf
+tools/glyphnames.json
+testdata/*.ref.json
+testdata/*.rust.json
+__pycache__/

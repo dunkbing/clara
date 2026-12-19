@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "clara-native",
+      "version": "0.1.0",
+      "path": "ext/clara-native",
+      "module": "clara-native"
+    }
+  ]
+}
