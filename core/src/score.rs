@@ -31,6 +31,10 @@ pub struct ScoreSettings {
     /// Write an accompaniment in this style from the recognized chords
     /// instead of transcribing the notes.
     pub accompaniment: Option<Style>,
+    /// The recording's loudness ([`crate::audio::loudness`]): a piano cover
+    /// follows its dynamics, sparer where it is quiet and fuller where it is
+    /// loud. Empty: one texture throughout.
+    pub loudness: Vec<f32>,
 }
 
 impl Default for ScoreSettings {
@@ -43,6 +47,7 @@ impl Default for ScoreSettings {
             remove_overtones: true,
             ghost_filter: true,
             accompaniment: None,
+            loudness: Vec::new(),
         }
     }
 }
@@ -556,8 +561,15 @@ fn estimate_key(notes: &[NoteEvent]) -> (i8, bool) {
             major[(tonic + i) % 12] = MAJOR_PROFILE[i];
             minor[(tonic + i) % 12] = MINOR_PROFILE[i];
         }
+        let total: f64 = hist.iter().sum::<f64>().max(1e-9);
         for (profile, is_minor) in [(major, false), (minor, true)] {
-            let r = correlation(&hist, &profile);
+            // Less the share of notes the key signature would need accidentals
+            // for (a minor key's raised seventh is its own): keys a fifth apart
+            // can correlate alike, as A-flat and D-flat major do for Let It Go,
+            // where G is common and G-flat all but absent.
+            let scale: &[usize] = if is_minor { &[0, 2, 3, 5, 7, 8, 10, 11] } else { &[0, 2, 4, 5, 7, 9, 11] };
+            let inside: f64 = scale.iter().map(|&d| hist[(tonic + d) % 12]).sum();
+            let r = correlation(&hist, &profile) - 0.75 * (1.0 - inside / total);
             if r > best.0 {
                 let major_tonic = if is_minor { (tonic + 3) % 12 } else { tonic };
                 // Pitch class -> fifths, preferring at most 6 accidentals,
@@ -665,6 +677,64 @@ pub fn spell(midi: u8, fifths: i8, minor: bool) -> (u8, i8, i8) {
 type QNote = GridNote;
 
 /// Assign each note to a hand (0 right, 1 left).
+/// How loud each measure of a recording is, as a cover's texture: 0 soft,
+/// 1 medium, 2 loud. Each measure's level (the median of it and its
+/// neighbours) is ranked within the song: the quietest fifth is soft and
+/// the loudest two fifths loud, if also more than 4 dB under (or within
+/// 4 dB of) the song's loud level, its 90th-percentile measure; a song that
+/// keeps one level stays medium. No level holds for a single measure. All
+/// medium without a loudness curve. Measure `k` is the grid's ticks from
+/// `k * measure_len`, with tick 0 at beat `origin / DIVISIONS` of `grid`.
+fn measure_levels(loudness: &[f32], grid: &BeatGrid, origin: i64, measure_len: i64, n_measures: i64) -> Vec<u8> {
+    let n = n_measures.max(0) as usize;
+    if loudness.is_empty() || n == 0 {
+        return vec![1; n];
+    }
+    let at = |tick: i64| grid.time((tick + origin) as f64 / DIVISIONS as f64);
+    let db: Vec<f64> = (0..n as i64)
+        .map(|k| {
+            let a = ((at(k * measure_len) / crate::audio::LOUDNESS_HOP).floor().max(0.0) as usize).min(loudness.len());
+            let b = ((at((k + 1) * measure_len) / crate::audio::LOUDNESS_HOP).ceil().max(0.0) as usize).clamp(a, loudness.len());
+            let frames = &loudness[a..b];
+            let rms = if frames.is_empty() { 0.0 } else { (frames.iter().map(|x| (x * x) as f64).sum::<f64>() / frames.len() as f64).sqrt() };
+            20.0 * (rms + 1e-6).log10()
+        })
+        .collect();
+    let quantile = |v: &[f64], q: f64| {
+        let mut sorted = v.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[((sorted.len() - 1) as f64 * q).round() as usize]
+    };
+    let reference = quantile(&db, 0.9);
+    let smooth: Vec<f64> = (0..n)
+        .map(|k| {
+            let mut w: Vec<f64> = db[k.saturating_sub(1)..(k + 2).min(n)].to_vec();
+            w.sort_by(f64::total_cmp);
+            w[w.len() / 2]
+        })
+        .collect();
+    let (quiet, loud) = (quantile(&smooth, 0.2), quantile(&smooth, 0.6));
+    let mut levels: Vec<u8> = smooth
+        .iter()
+        .map(|&x| {
+            if x < quiet && x < reference - 4.0 {
+                0
+            } else if x > loud && x > reference - 4.0 {
+                2
+            } else {
+                1
+            }
+        })
+        .collect();
+    // A level held for one measure takes the one before it.
+    for k in 1..n {
+        if levels[k] != levels[k - 1] && levels.get(k + 1).is_some_and(|&next| next != levels[k]) {
+            levels[k] = levels[k - 1];
+        }
+    }
+    levels
+}
+
 /// Which hand plays each note (0 right, 1 left).
 fn separate_hands(notes: &[QNote], split: Option<u8>) -> Vec<usize> {
     if let Some(sp) = split {
@@ -1082,6 +1152,8 @@ fn draft_and_timing(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s:
             let velocity = v[v.len() / 2].clamp(60, 95);
             let groove = chords::groove(&both, measure_len as i64);
             let figures: &[QNote] = if heard.is_empty() { &q } else { &heard };
+            let last = spans.iter().map(|sp| sp.end).max().unwrap_or(0);
+            let levels = measure_levels(&s.loudness, &grid, origin, measure_len as i64, (last + measure_len as i64 - 1) / measure_len as i64);
             let parts = chords::CoverParts {
                 spans: &spans,
                 melody: &line,
@@ -1092,6 +1164,7 @@ fn draft_and_timing(notes: &[NoteEvent], melody_source: Option<&[NoteEvent]>, s:
                 fast,
                 fifths: key_fifths,
                 minor,
+                levels: &levels,
             };
             (chords::cover(&parts), spans)
         }

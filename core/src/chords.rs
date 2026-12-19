@@ -714,6 +714,9 @@ pub struct CoverParts<'a> {
     pub fast: bool,
     pub fifths: i8,
     pub minor: bool,
+    /// Each measure's texture, from the recording's loudness: 0 soft,
+    /// 1 medium, 2 loud (measures past the end are medium).
+    pub levels: &'a [u8],
 }
 
 /// A piano cover: `[right hand, left hand]`.
@@ -727,8 +730,21 @@ pub struct CoverParts<'a> {
 /// one a broken chord in eighths: bass, fifth, octave, tenth, or bass,
 /// fifth, octave, fifth when `fast`; the bass with an open fifth on each
 /// downbeat and chord change.
+///
+/// That is the medium texture. Where the recording is soft the right hand
+/// adds a chord tone only on strong beats and the left holds the bass and
+/// fifth; where it is loud the right hand puts up to three chord tones under
+/// the melody's strong notes, in octaves where it sits below C5, and the
+/// left plays the bass in octaves with chords on the other beats. Soft measures are played
+/// quieter and loud ones louder.
 pub fn cover(parts: &CoverParts) -> [Vec<GridNote>; 2] {
-    let CoverParts { spans, melody, figures, groove, measure_len, velocity, fast, fifths, minor } = *parts;
+    let CoverParts { spans, melody, figures, groove, measure_len, velocity, fast, fifths, minor, levels } = *parts;
+    let level_at = |t: i64| levels.get(t.div_euclid(measure_len).max(0) as usize).copied().unwrap_or(1);
+    let louder = |v: u8, t: i64| match level_at(t) {
+        0 => v.saturating_sub(12).max(30),
+        2 => v.saturating_add(10).min(120),
+        _ => v,
+    };
     let lh_vel = velocity.saturating_sub(15).max(40);
     let fill_vel = velocity.saturating_sub(20).max(35);
 
@@ -761,18 +777,38 @@ pub fn cover(parts: &CoverParts) -> [Vec<GridNote>; 2] {
         let pos = n.start.rem_euclid(measure_len);
         let strong = pos == 0 || (even && pos == half) || n.start == span.start;
         let on_beat = pos % BEAT == 0;
-        let count = if strong && n.dur >= BEAT / 2 {
-            2
-        } else if on_beat && n.dur >= BEAT {
-            1
-        } else {
-            0
+        // Loud: the melody in octaves (below C5), chord tones between.
+        if level_at(n.start) == 2 && on_beat && n.dur >= BEAT / 2 && n.pitch < 72 {
+            let top = n.pitch + 12;
+            rh.push(GridNote { start: n.start, dur: n.dur, pitch: top, velocity: n.velocity });
+            let pcs = span.chord.pitch_classes();
+            let wanted = if strong { 2 } else { 1 };
+            let mut used = vec![n.pitch % 12];
+            for q in (n.pitch + 3..=top - 3).rev() {
+                if used.len() > wanted {
+                    break;
+                }
+                if pcs.contains(&(q % 12)) && !used.contains(&(q % 12)) {
+                    used.push(q % 12);
+                    rh.push(GridNote { start: n.start, dur: n.dur, pitch: q, velocity: fill_vel });
+                }
+            }
+            continue;
+        }
+        let count = match level_at(n.start) {
+            0 => usize::from(strong && n.dur >= BEAT / 2),
+            2 if strong && n.dur >= BEAT / 2 => 3,
+            2 if on_beat && n.dur >= BEAT / 2 => 2,
+            _ if strong && n.dur >= BEAT / 2 => 2,
+            _ if on_beat && n.dur >= BEAT => 1,
+            _ => 0,
         };
-        // The highest chord tones a third to a tenth below, on distinct
-        // pitch classes other than the melody's.
+        // The highest chord tones a third to a tenth below (an octave for a
+        // full chord), on distinct pitch classes other than the melody's.
         let pcs = span.chord.pitch_classes();
         let mut used = vec![n.pitch % 12];
-        for q in (n.pitch as i32 - 15..=n.pitch as i32 - 3).rev() {
+        let reach = if count >= 3 { 12 } else { 15 };
+        for q in (n.pitch as i32 - reach..=n.pitch as i32 - 3).rev() {
             if used.len() > count || q < 55 {
                 break;
             }
@@ -875,17 +911,89 @@ pub fn cover(parts: &CoverParts) -> [Vec<GridNote>; 2] {
         }
     }
 
-    // Left hand.
+    // Left hand, a chord (or the part of it in one measure, where the
+    // texture changes within it) at a time.
     let mut lh: Vec<GridNote> = Vec::new();
     let mut bass: Option<u8> = None;
+    let mut pieces: Vec<ChordSpan> = Vec::new();
     for span in spans {
+        let mut start = span.start;
+        while start < span.end {
+            let mut end = span.end;
+            let mut m = (start.div_euclid(measure_len) + 1) * measure_len;
+            while m < span.end {
+                if level_at(m) != level_at(start) {
+                    end = m;
+                    break;
+                }
+                m += measure_len;
+            }
+            pieces.push(ChordSpan { start, end, chord: span.chord });
+            start = end;
+        }
+    }
+    for span in &pieces {
         let chord = span.chord;
+        let level = level_at(span.start);
         let b = bass_note(chord.bass_pc(), bass);
         bass = Some(b);
         let fifth = nearest_tone(&chord, b as i32 + 7);
         let fifth = if fifth > b + 9 { fifth - 12 } else { fifth };
         let octave = nearest_tone(&chord, b as i32 + 12);
         let tenth = nearest_tone(&chord, b as i32 + 16);
+        if level == 0 {
+            // Soft: the bass and its fifth, held, struck again each measure.
+            let mut t = span.start;
+            while t < span.end {
+                let stop = span.end.min((t.div_euclid(measure_len) + 1) * measure_len);
+                for p in [b, fifth] {
+                    if p >= b {
+                        lh.push(GridNote { start: t, dur: stop - t, pitch: p, velocity: lh_vel });
+                    }
+                }
+                t = stop;
+            }
+            continue;
+        }
+        if level == 2 {
+            // Loud: the bass in octaves where a measure or the chord starts,
+            // a close chord above it on the other beats (or groove onsets).
+            // A close chord of up to three tones from the first chord tone
+            // above the bass, within C3..D4 (the bass staff).
+            let pcs = chord.pitch_classes();
+            let low = (b + 3..=b + 15).find(|&p| pcs.contains(&(p % 12)) && p >= 48).unwrap_or(b + 12);
+            let mut triad = vec![low];
+            let mut p = low;
+            while triad.len() < 3 && p < 62 {
+                p += 1;
+                if pcs.contains(&(p % 12)) && !triad.iter().any(|&x| x % 12 == p % 12) {
+                    triad.push(p);
+                }
+            }
+            let mut onsets: Vec<i64> = Vec::new();
+            let mut m = span.start.div_euclid(measure_len) * measure_len;
+            while m < span.end {
+                onsets.extend((0..measure_len / BEAT).map(|k| m + k * BEAT));
+                m += measure_len;
+            }
+            onsets.retain(|&t| t > span.start && t < span.end);
+            onsets.insert(0, span.start);
+            for k in 0..onsets.len() {
+                let t = onsets[k];
+                let stop = onsets.get(k + 1).copied().unwrap_or(span.end).min(t + BEAT);
+                let v = lh_vel;
+                if t == span.start || t.rem_euclid(measure_len) == 0 {
+                    for p in [b.saturating_sub(12), b] {
+                        lh.push(GridNote { start: t, dur: stop - t, pitch: p, velocity: v });
+                    }
+                } else {
+                    for &p in &triad {
+                        lh.push(GridNote { start: t, dur: stop - t, pitch: p, velocity: v.saturating_sub(8) });
+                    }
+                }
+            }
+            continue;
+        }
         // Onsets in this span: the span's start, then the pattern's.
         let mut onsets: Vec<(i64, u8)> = Vec::new();
         match groove {
@@ -931,6 +1039,9 @@ pub fn cover(parts: &CoverParts) -> [Vec<GridNote>; 2] {
                 lh.push(GridNote { start: t, dur: stop - t, pitch: fifth, velocity: lh_vel });
             }
         }
+    }
+    for n in rh.iter_mut().chain(lh.iter_mut()) {
+        n.velocity = louder(n.velocity, n.start);
     }
     rh.sort_by_key(|n| (n.start, n.pitch));
     lh.sort_by_key(|n| (n.start, n.pitch));
@@ -1028,7 +1139,7 @@ mod tests {
         let spans = [ChordSpan { start: 0, end: ml, chord: c }, ChordSpan { start: ml, end: 3 * ml, chord: g }];
         // A sung line an octave low (moved up), with a rest in measure 3.
         let melody = [note(0, BEAT, 52), note(BEAT, BEAT, 55), note(2 * BEAT, 2 * BEAT, 60), note(ml, 2 * BEAT, 59), note(ml + 2 * BEAT, 2 * BEAT, 62)];
-        let parts = CoverParts { spans: &spans, melody: &melody, figures: &[], groove: None, measure_len: ml, velocity: 80, fast: false, fifths: 0, minor: false };
+        let parts = CoverParts { spans: &spans, melody: &melody, figures: &[], groove: None, measure_len: ml, velocity: 80, fast: false, fifths: 0, minor: false, levels: &[] };
         let [rh, lh] = cover(&parts);
         // The melody moves up an octave, so its median is near A4.
         let top = |t: i64| rh.iter().filter(|n| n.start == t).map(|n| n.pitch).max();
@@ -1043,5 +1154,35 @@ mod tests {
         // The left hand: bass and open fifth on each downbeat, at most up to E4.
         assert!(lh.iter().any(|n| n.start == 0 && n.pitch % 12 == 0) && lh.iter().any(|n| n.start == 0 && n.pitch % 12 == 7));
         assert!(lh.iter().all(|n| n.pitch <= 64));
+    }
+
+    #[test]
+    fn cover_follows_the_dynamics() {
+        let ml = 4 * BEAT;
+        let c = Chord { root: 0, quality: Quality::Major, bass: None };
+        let spans = [ChordSpan { start: 0, end: 2 * ml, chord: c }];
+        let melody = [note(0, BEAT, 64), note(BEAT, BEAT, 67), note(ml, BEAT, 64), note(ml + BEAT, BEAT, 67)];
+        let parts = CoverParts { spans: &spans, melody: &melody, figures: &[], groove: None, measure_len: ml, velocity: 80, fast: false, fifths: 0, minor: false, levels: &[0, 2] };
+        let [rh, lh] = cover(&parts);
+        // Soft: the bass and fifth held through the measure, one chord tone
+        // under the downbeat and none under beat 2, played quieter.
+        let soft: Vec<&GridNote> = lh.iter().filter(|n| n.start < ml).collect();
+        assert_eq!(soft.len(), 2, "{soft:?}");
+        assert!(soft.iter().all(|n| n.start == 0 && n.dur == ml));
+        assert_eq!(rh.iter().filter(|n| n.start == 0).count(), 2);
+        assert_eq!(rh.iter().filter(|n| n.start == BEAT).count(), 1);
+        // Loud: the bass in octaves on the downbeat, chords on beats 2-4 in
+        // the bass staff, the melody in octaves, played louder.
+        let down: Vec<u8> = lh.iter().filter(|n| n.start == ml).map(|n| n.pitch).collect();
+        assert_eq!(down.len(), 2);
+        assert_eq!(down[1] - down[0], 12);
+        for k in 1..4 {
+            let chord: Vec<&GridNote> = lh.iter().filter(|n| n.start == ml + k * BEAT).collect();
+            assert_eq!(chord.len(), 3);
+            assert!(chord.iter().all(|n| (48..=62).contains(&n.pitch) && [0, 4, 7].contains(&(n.pitch % 12))));
+        }
+        assert!(rh.iter().any(|n| n.start == ml && n.pitch == 76));
+        let vel = |t: i64| rh.iter().find(|n| n.start == t).unwrap().velocity;
+        assert!(vel(0) < vel(ml));
     }
 }

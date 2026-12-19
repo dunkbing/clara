@@ -110,7 +110,7 @@ fn listen(audio: &Audio, model: Model) -> Result<Heard, String> {
     }
     let melody = if both { Some(hear_melody(audio, split, 0.93)?) } else { None };
     set_stage("Writing the score", 0.94);
-    let settings = score::ScoreSettings { accompaniment: style, ..model.score_settings() };
+    let settings = score::ScoreSettings { accompaniment: style, loudness: clara_core::audio::loudness(audio), ..model.score_settings() };
     let draft = score::draft_with_melody(&notes, melody.as_deref(), &settings);
     Ok((notes, melody, settings, draft))
 }

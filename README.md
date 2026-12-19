@@ -13,9 +13,12 @@ Three kinds of sheet:
   line, kept to chord and key tones) fill in, or else the chord and an eighth-note
   arpeggio. The left hand plays the song's bass rhythm with clean chord tones when
   the transcription shows a steady one, else a broken chord in eighths. Breaks of
-  up to four bars (drum fills, risers) keep the chord going. The melody always
-  comes from Basic Pitch, which hears voices; with the piano model selected, the
-  chords and bass rhythm come from both transcriptions.
+  up to four bars (drum fills, risers) keep the chord going. The cover follows the
+  recording's dynamics: its quietest passages get a held bass and fifth under a
+  sparer melody, its loudest the bass in octaves with chords on the other beats
+  under the melody in octaves, filled with chord tones (and they are played softer
+  and louder). The melody always comes from Basic Pitch, which hears voices; with
+  the piano model selected, the chords and bass rhythm come from both transcriptions.
 - **Accompaniment**: the chords are recognized from what was played, and a new
   two-hand accompaniment without the melody is written from them, with chord
   symbols: *Block chords*, *Pop* (oom-pah bass, a waltz in 3/4) or *Ballad*
@@ -75,7 +78,7 @@ Two transcription models, chosen in the toolbar ("Listen for"):
 | `core/src/audio.rs` | Decodes MP3, AAC/M4A, WAV, FLAC, OGG/Vorbis, ALAC, AIFF, CAF and the audio of MP4/MOV/MKV/WebM files (Symphonia), plus a windowed-sinc resampler |
 | `core/src/piano.rs` | Kong et al.'s piano transcription: a torchlibrosa-exact log-mel front end, 10 s segments with 1 s margins, the note model on ONNX Runtime (`ort`, feature `onnxruntime`, on by default) or on tract without it, and the regression post-processor (onset/offset peaks at sub-frame precision, velocities). The 40 MB f16 model is compiled in. |
 | `core/src/transcribe.rs` | Port of Spotify's Basic Pitch (model + polyphonic note decoder) on `tract-onnx`. The 230 KB model is compiled in. |
-| `core/src/score.rs` | Overtone clean-up, DP beat tracking, tempo octave choice, 3/4 vs 4/4 from bar-level repetition, downbeat from accents and harmonic change, Aarden–Essen key finding (major or relative minor told apart by the tonic chord), quantization, hand separation, pitch spelling, notatable durations with ties |
+| `core/src/score.rs` | Overtone clean-up, DP beat tracking, tempo octave choice, 3/4 vs 4/4 from bar-level repetition, downbeat from accents and harmonic change, Aarden–Essen key finding (weighed against the accidentals each key signature would need; major or relative minor told apart by the tonic chord), the loudness levels a cover follows, quantization, hand separation, pitch spelling, notatable durations with ties |
 | `core/src/chords.rs` | Chord recognition (beat profiles against chord templates, with Viterbi smoothing that favours changes on downbeats), chord-symbol spelling by scale degree, the voice-led accompaniment styles, and the piano cover (melody harmonization, the song's bass groove) |
 | `core/src/melody.rs` | Melody extraction from a song's transcription: frame salience, a Viterbi path through pitches and rests, fragment merging, a register check |
 | `core/src/edit.rs` | The score editor: the draft (notes on the grid, chord symbols, key, meter, tempo), its commands, the selection and caret, the clipboard and undo |

@@ -58,6 +58,7 @@ fn main() {
         tempo_bpm: flag("--tempo"),
         beats_per_measure: flag("--meter").map(|v| v as u8),
         accompaniment: style,
+        loudness: clara_core::audio::loudness(&audio),
         ..Default::default()
     };
     let t = Instant::now();
@@ -77,6 +78,9 @@ fn main() {
 
     let w = |name: &str, data: &[u8]| std::fs::write(out.join(name), data).expect("write output");
     w("notes.json", serde_json::to_string(&notes).unwrap().as_bytes());
+    if let Some(heard) = &melody_notes {
+        w("heard.json", serde_json::to_string(heard).unwrap().as_bytes());
+    }
     w("cleaned.json", serde_json::to_string(&score::clean(&notes, &settings)).unwrap().as_bytes());
     w("score.json", serde_json::to_string_pretty(&sc).unwrap().as_bytes());
     w("sheet.json", serde_json::to_string(&sheet).unwrap().as_bytes());

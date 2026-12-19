@@ -88,6 +88,19 @@ pub fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Audio, Error> {
 }
 
 /// Band-limited resampling with a Blackman-windowed sinc kernel.
+/// Seconds between the values of [`loudness`].
+pub const LOUDNESS_HOP: f64 = 0.1;
+
+/// The loudness of `audio`: its RMS level over each [`LOUDNESS_HOP`].
+pub fn loudness(audio: &Audio) -> Vec<f32> {
+    let hop = ((audio.sample_rate as f64 * LOUDNESS_HOP).round() as usize).max(1);
+    audio
+        .samples
+        .chunks(hop)
+        .map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt())
+        .collect()
+}
+
 pub fn resample(audio: &Audio, to_rate: u32) -> Audio {
     if audio.sample_rate == to_rate {
         return audio.clone();
