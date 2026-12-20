@@ -146,10 +146,13 @@ Reproduce: `tools/maestro_fetch.py` range-reads just the excerpts (about 150 MB)
 - Offsets score low on both models (the `+offset` column of `eval_maestro.py`): the piano model's note ends
   include the sustain pedal, the ground truth's are key releases.
 - Melody (piano cover): on ten POP909 songs (MIT) rendered as full mixes with FluidSynth (melody on a voice
-  or lead patch, sub-melody, accompaniment, bass, drums), the extracted melody scores note F1 0.64 against
-  the true melody (onsets within 100 ms), against 0.48 for the top note at each onset. Basic Pitch hears
-  77–96% of those melodies; the piano model only 25–50% where the melody is a voice or flute. Most misses
-  are repeated notes sung legato, which Basic Pitch hears as one note.
+  or lead patch, sub-melody, accompaniment, bass, drums), the extracted melody scores note F1 0.72 against
+  the true melody (onsets within 100 ms; precision 0.76, recall 0.69), against 0.48 for the top note at each
+  onset. It was 0.63 before notes started where Basic Pitch struck them rather than where the path reached
+  them, and before the piano model's strikes were limited to melodies it hears being struck (0.96 on the
+  synthetic test tune, played on a piano). Basic Pitch hears 77–96% of those melodies; the piano model
+  only 25–50% where the melody is a voice or flute. Most misses are repeated notes sung legato, which
+  Basic Pitch hears as one note.
 - Chords (piano cover): on the same POP909 mixes against their chord annotations (mir_eval, by duration),
   major/minor accuracy is 0.84 from both transcriptions, 0.79 from the piano model's alone, 0.80 from
   Basic Pitch's alone.

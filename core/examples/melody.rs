@@ -1,11 +1,12 @@
 //! Dev probe: the melody `melody::extract` finds in a notes.json, as JSON.
-//! cargo run --release -p clara-core --example melody -- notes.json > melody.json
+//! cargo run --release -p clara-core --example melody -- notes.json [attacks.json] > melody.json
+//! With a second transcription, `melody::extract_with_attacks` (a cover's melody).
 use clara_core::{melody, transcribe::NoteEvent};
 
 fn main() {
-    let path = std::env::args().nth(1).expect("notes.json");
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let notes: Vec<NoteEvent> = v
+    let load = |path: &str| -> Vec<NoteEvent> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        v
         .as_array()
         .unwrap()
         .iter()
@@ -15,6 +16,13 @@ fn main() {
             pitch: n["pitch"].as_u64().unwrap() as u8,
             velocity: n["velocity"].as_u64().unwrap() as u8,
         })
-        .collect();
-    println!("{}", serde_json::to_string(&melody::extract(&notes)).unwrap());
+        .collect()
+    };
+    let args: Vec<String> = std::env::args().collect();
+    let notes = load(&args[1]);
+    let line = match args.get(2) {
+        Some(attacks) => melody::extract_with_attacks(&notes, Some(&load(attacks))),
+        None => melody::extract(&notes),
+    };
+    println!("{}", serde_json::to_string(&line).unwrap());
 }

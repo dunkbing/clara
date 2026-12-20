@@ -4,12 +4,12 @@
 //! The transcribed notes become a pitch salience per frame (velocity, a
 //! broad register preference and a bonus for the top voice), and a Viterbi
 //! path through pitch and rest states favours staying on a note and small
-//! steps. Runs of the path become notes, split where the transcription heard
-//! a fresh attack on the same pitch.
+//! steps. Runs of the path become notes that start where the transcription
+//! struck them, split where it heard a fresh attack on the same pitch.
 //!
 //! Tuned on ten POP909 songs rendered as full mixes (melody on a voice or
 //! lead patch, sub-melody, accompaniment, bass and drums), transcribed with
-//! Basic Pitch: note F1 0.63 against the true melody (onsets within 100 ms),
+//! Basic Pitch: note F1 0.72 against the true melody (onsets within 100 ms),
 //! where the top note at each onset scores 0.48. Most of the misses are
 //! repeated notes sung legato, which the transcription hears as one.
 
@@ -21,20 +21,26 @@ const FPS: f64 = 50.0;
 const LO: u8 = 52;
 const HI: u8 = 84;
 /// Salience of the rest state: below it, a frame is silence.
-const REST: f64 = 0.35;
+const REST: f64 = 0.45;
 /// Cost per semitone of a leap, and of any change of pitch.
-const JUMP: f64 = 0.08;
+const JUMP: f64 = 0.12;
 const SWITCH: f64 = 0.6;
 /// Cost of starting or ending a phrase.
 const REST_SWITCH: f64 = 0.6;
 /// Extra salience for the highest pitch sounding in a frame.
 const TOP: f64 = 0.4;
 /// Width (semitones) of the register preference around the song's centre.
-const WIDTH: f64 = 16.0;
+const WIDTH: f64 = 22.0;
 /// A same-pitch note that follows another without this gap (seconds) is a
 /// fragment of it unless struck harder (by `REATTACK`).
 const GAP: f64 = 0.03;
 const REATTACK: f64 = 1.2;
+/// How far back (seconds) a run's start moves to the onset of the
+/// transcribed note it lies in.
+const LOOK_BACK: f64 = 0.3;
+/// The second transcription's strikes split notes only when it hears this
+/// share of the melody's onsets: the melody itself is struck.
+const STRUCK: f64 = 0.85;
 const MIN_FRAMES: usize = 3;
 /// A sung melody stays within about ten semitones below its median: notes
 /// lower than that around them (within `REGISTER_WINDOW` s) are backing.
@@ -50,10 +56,21 @@ pub fn extract(notes: &[NoteEvent]) -> Vec<NoteEvent> {
 /// a same-pitch note of `struck` starting within 50 ms marks a fresh
 /// strike, not a fragment. The piano model fires on struck notes and
 /// hardly on sustained voices, so a melody re-struck on a piano, guitar or
-/// synth keeps its repeated notes (F1 0.70 to 0.91 on the synthetic test
-/// tune, 0.63 to 0.62 on the POP909 mixes, whose piano accompaniment
-/// sometimes doubles the melody).
+/// synth keeps its repeated notes (F1 0.91 to 0.96 on the synthetic test
+/// tune). The evidence is used only when it hears most of the melody's
+/// onsets: under a sung melody, a piano accompaniment that doubles its
+/// pitch would split held notes (POP909 mixes 0.69 with it, 0.72 without).
 pub fn extract_with_attacks(notes: &[NoteEvent], struck: Option<&[NoteEvent]>) -> Vec<NoteEvent> {
+    let plain = line(notes, None);
+    let Some(struck) = struck else { return plain };
+    let heard = plain.iter().filter(|n| struck.iter().any(|x| x.pitch == n.pitch && (x.start - n.start).abs() <= 0.05)).count();
+    if plain.is_empty() || (heard as f64) < STRUCK * plain.len() as f64 {
+        return plain;
+    }
+    line(notes, Some(struck))
+}
+
+fn line(notes: &[NoteEvent], struck: Option<&[NoteEvent]>) -> Vec<NoteEvent> {
     let cands: Vec<&NoteEvent> = notes.iter().filter(|n| (LO..=HI).contains(&n.pitch) && n.end - n.start >= 0.05).collect();
     if cands.is_empty() {
         return Vec::new();
@@ -149,7 +166,7 @@ pub fn extract_with_attacks(notes: &[NoteEvent], struck: Option<&[NoteEvent]>) -
 
     // Runs of the path become notes, cut at fresh attacks; onsets snap to the
     // transcribed onset when one is within 3 frames.
-    let mut out = Vec::new();
+    let mut out: Vec<NoteEvent> = Vec::new();
     let mut t = 0;
     while t < frames {
         let s = path[t];
@@ -170,8 +187,33 @@ pub fn extract_with_attacks(notes: &[NoteEvent], struck: Option<&[NoteEvent]>) -
                 continue;
             }
             let near = attacks[s].iter().copied().filter(|&o| o.abs_diff(a) <= 3).min_by_key(|&o| o.abs_diff(a));
-            let start = near.unwrap_or(a) as f64 / FPS;
             let pitch = LO + s as u8;
+            let mut start = near.unwrap_or(a) as f64 / FPS;
+            if k == 0 && near.is_none() {
+                // The path often reaches a note late (it was still on the
+                // last one's tail): start where the transcription struck it,
+                // shortening the note before.
+                let at = a as f64 / FPS;
+                let struck_at = cands
+                    .iter()
+                    .filter(|n| n.pitch == pitch && n.start <= at && n.end >= at && n.start >= at - LOOK_BACK)
+                    .map(|n| n.start)
+                    .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+                if let Some(o) = struck_at {
+                    start = o;
+                    while let Some(last) = out.last_mut() {
+                        if last.end <= start {
+                            break;
+                        }
+                        if start - last.start < MIN_FRAMES as f64 / FPS {
+                            out.pop();
+                        } else {
+                            last.end = start;
+                            break;
+                        }
+                    }
+                }
+            }
             let velocity = cands
                 .iter()
                 .filter(|n| n.pitch == pitch && n.start < b as f64 / FPS && n.end > a as f64 / FPS)
@@ -222,6 +264,29 @@ mod tests {
         let pitches: Vec<u8> = m.iter().map(|x| x.pitch).collect();
         assert_eq!(pitches, vec![72, 74, 76, 77, 79, 77, 76, 74]);
         assert!((m[3].start - 1.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_late_path_starts_at_the_strike() {
+        // A held G, then an A struck under its tail: the A starts at its own
+        // onset, not where the path left the G.
+        let notes = vec![n(0.0, 1.2, 67, 100), n(1.0, 2.0, 69, 90), n(1.0, 2.0, 57, 70)];
+        let m = extract(&notes);
+        let got: Vec<(u8, i64)> = m.iter().map(|x| (x.pitch, (x.start * 10.0).round() as i64)).collect();
+        assert_eq!(got, vec![(67, 0), (69, 10)]);
+        assert!(m[0].end <= m[1].start + 1e-9);
+    }
+
+    #[test]
+    fn strikes_split_only_a_struck_melody() {
+        // One long E heard as two fragments; a second transcription strikes
+        // its second half. With no other evidence of striking it stays one
+        // note; when the second transcription hears every onset, it splits.
+        let notes = vec![n(0.0, 0.5, 64, 100), n(0.5, 1.0, 64, 95), n(1.0, 1.5, 67, 100), n(1.5, 2.0, 65, 100)];
+        let some = vec![n(0.5, 0.9, 64, 80)];
+        let all = vec![n(0.0, 0.4, 64, 80), n(0.5, 0.9, 64, 80), n(1.0, 1.4, 67, 80), n(1.5, 1.9, 65, 80)];
+        assert_eq!(extract_with_attacks(&notes, Some(&some)).len(), 3);
+        assert_eq!(extract_with_attacks(&notes, Some(&all)).len(), 4);
     }
 
     #[test]
